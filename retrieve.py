@@ -4,7 +4,7 @@ Retrieve top-k chunks for a query using FAISS index.
 import json
 import sys
 from pathlib import Path
-from typing import List, Dict, Any, Tuple, Optional
+from typing import List, Dict, Any, Tuple, Optional, Set
 
 import faiss
 import numpy as np
@@ -75,6 +75,7 @@ def retrieve(
     question: str,
     k: Optional[int] = None,
     config_path: str = "config.yaml",
+    slug_filter: Optional[Set[str]] = None,
 ) -> Tuple[List[Dict[str, Any]], float]:
     """
     Retrieve top-k chunks for a question.
@@ -83,10 +84,11 @@ def retrieve(
         question: User question
         k: Number of chunks to retrieve (default from config)
         config_path: Path to config.yaml
+        slug_filter: Optional set of scheme slugs to restrict retrieval to
     
     Returns:
         Tuple of (results, best_score) where each result dict contains:
-        text, scheme, section, url, retrieved, score
+        text, scheme, slug, section, url, retrieved, score, level, state
     """
     global _config
     if _config is None:
@@ -96,6 +98,7 @@ def retrieve(
     top_k = k if k is not None else config["retrieval"]["top_k"]
     score_threshold = config["retrieval"]["score_threshold"]
     normalize = config["embedding"]["normalize_embeddings"]
+    multiplier = config["retrieval"].get("slug_filter_multiplier", 4)
     
     model = _get_model(config)
     index, chunks = _get_cached_index_chunks(config)
@@ -103,8 +106,9 @@ def retrieve(
     # Embed query
     query_embedding = embed_query(question, model, normalize)
     
-    # Search
-    scores, indices = index.search(query_embedding, top_k)
+    # Search: if filtering by slug, fetch more candidates to avoid missing target scheme chunks
+    search_k = min(len(chunks), top_k if not slug_filter else top_k * multiplier)
+    scores, indices = index.search(query_embedding, search_k)
     
     # Filter by threshold and build results
     results = []
@@ -113,21 +117,25 @@ def retrieve(
     for score, idx in zip(scores[0], indices[0]):
         if idx == -1:
             continue
+        chunk = chunks[idx]
+        if slug_filter and chunk.get("slug") not in slug_filter:
+            continue
         if score >= score_threshold:
-            chunk = chunks[idx].copy()
-            chunk["score"] = float(score)
-            # Keep only required fields
             result = {
                 "text": chunk["text"],
                 "scheme": chunk["scheme"],
                 "slug": chunk["slug"],
                 "section": chunk["section"],
+                "level": chunk.get("level"),
+                "state": chunk.get("state"),
                 "url": chunk["url"],
                 "retrieved": chunk["retrieved"],
                 "score": float(score),
             }
             results.append(result)
             best_score = max(best_score, float(score))
+            if len(results) >= top_k:
+                break
     
     return results, best_score
 

@@ -11,6 +11,7 @@ import yaml
 
 from retrieve import retrieve
 from llm import LLMProvider, get_default_provider, create_provider
+from resolve import SchemeResolver, QuestionType, ResolvedQuestion
 
 
 @dataclass
@@ -24,6 +25,7 @@ class AnswerResult:
     language: str
     abstained: bool = False
     abstain_reason: Optional[str] = None
+    resolved_question: Optional[ResolvedQuestion] = None
 
 
 class AnswerGenerator:
@@ -54,6 +56,11 @@ class AnswerGenerator:
         self.config = config
         self.answer_config = config.get("answer", {})
         self._indexed_chunks: Optional[List[Dict[str, Any]]] = None
+
+        # Scheme Resolver for routing and preventing cross-scheme contamination
+        alias_path = config.get("resolver", {}).get("alias_path", "data/scheme_aliases.json")
+        tags_path = config.get("resolver", {}).get("tags_path", "data/scheme_tags.json")
+        self.resolver = SchemeResolver(alias_path=alias_path, tags_path=tags_path)
     
     def generate(
         self,
@@ -75,8 +82,24 @@ class AnswerGenerator:
             raise ValueError("detail must be 'brief' or 'detailed'")
         mode = self.answer_config.get(detail, {})
 
-        # Retrieve relevant chunks
-        chunks, best_score = retrieve(question, config_path=self.config_path)
+        # 1. Resolve question BEFORE retrieval to determine scheme/tag boundary
+        resolved = self.resolver.resolve(question)
+        slug_filter = None
+        if resolved.question_type == QuestionType.NAMED_SCHEME:
+            slug_filter = {resolved.slug} if resolved.slug else None
+        elif resolved.question_type == QuestionType.COMPARISON:
+            slug_filter = resolved.candidate_slugs if resolved.candidate_slugs else None
+        elif resolved.question_type == QuestionType.BROAD_GROUP and resolved.matched_tags:
+            candidate_slugs = self.resolver.slugs_for_tags(resolved.matched_tags)
+            if candidate_slugs:
+                slug_filter = candidate_slugs
+
+        # 2. Retrieve relevant chunks with slug filter
+        chunks, best_score = retrieve(
+            question,
+            config_path=self.config_path,
+            slug_filter=slug_filter,
+        )
         
         # Check if we have sufficient retrieval confidence
         if best_score < self.score_threshold or not chunks:
@@ -89,23 +112,15 @@ class AnswerGenerator:
                 language=language,
                 abstained=True,
                 abstain_reason="low_score",
+                resolved_question=resolved,
             )
-        
-        focus_slug = chunks[0].get("slug")
-        focus_scheme = chunks[0].get("scheme")
-        focus_gap = self.answer_config.get("focus_gap", 0.02)
-        top_score = chunks[0].get("score", best_score)
-        other_scheme_scores = [
-            chunk.get("score", 0.0)
-            for chunk in chunks
-            if chunk.get("slug") != focus_slug
-        ]
-        ambiguous = any(top_score - score <= focus_gap for score in other_scheme_scores)
 
+        # 3. Section expansion in detailed mode
         if detail == "detailed" and mode.get("expand_scheme_sections", False):
-            chunks = self._expand_scheme_chunks(chunks, mode)
-            if not ambiguous and focus_slug:
-                chunks = [chunk for chunk in chunks if chunk.get("slug") == focus_slug]
+            force_slugs = list(slug_filter) if slug_filter else None
+            chunks = self._expand_scheme_chunks(chunks, mode, force_slugs=force_slugs)
+            if slug_filter:
+                chunks = [chunk for chunk in chunks if chunk.get("slug") in slug_filter]
 
         max_context_chars = mode.get(
             "max_context_chars",
@@ -114,7 +129,7 @@ class AnswerGenerator:
         context, context_chunks = self._format_context(chunks, max_context_chars)
         response_instructions = self._response_instructions(detail, mode.get("max_words", 100))
         
-        # Generate answer with LLM
+        # 4. Generate answer with LLM
         answer = self.llm.generate_with_citations(
             question,
             context,
@@ -125,13 +140,13 @@ class AnswerGenerator:
         
         # Check if LLM also says "not found"
         abstained = answer.strip().lower() in ["not found", "नहीं मिला"]
-        
         abstain_reason = "model_not_found" if abstained else None
-        cited_numbers = {
-            int(number)
-            for number in re.findall(r"\[(\d+)\]", answer)
-            if 1 <= int(number) <= len(context_chunks)
-        }
+        cited_numbers_raw = [int(number) for number in re.findall(r"\[(\d+)\]", answer)]
+        invalid_citations = [
+            number for number in cited_numbers_raw
+            if number < 1 or number > len(context_chunks)
+        ]
+        cited_numbers = set(cited_numbers_raw) - set(invalid_citations)
         citations = [] if abstained else [
             {
                 "index": i + 1,
@@ -147,16 +162,25 @@ class AnswerGenerator:
             for i, chunk in enumerate(context_chunks)
             if i + 1 in cited_numbers
         ]
-        if detail == "detailed" and not ambiguous and not abstained and focus_slug:
-            other_cited_schemes = list(dict.fromkeys(
-                cite["scheme"] for cite in citations if cite.get("slug") != focus_slug
-            ))
-            for scheme_name in other_cited_schemes:
-                answer += (
-                    f"\n\nNote: part of this answer cites another scheme ({scheme_name}). "
-                    "Verify on the official portal."
-                )
-        
+
+        # Reject out-of-scope citations rather than silently removing citations
+        # while leaving the potentially unsupported answer visible.
+        out_of_scope_citations = False
+        if resolved.question_type == QuestionType.NAMED_SCHEME and resolved.slug:
+            out_of_scope_citations = any(c.get("slug") != resolved.slug for c in citations)
+        elif resolved.question_type == QuestionType.COMPARISON and resolved.candidate_slugs:
+            out_of_scope_citations = any(
+                c.get("slug") not in resolved.candidate_slugs for c in citations
+            )
+
+        if not abstained and (invalid_citations or out_of_scope_citations):
+            abstained = True
+            abstain_reason = (
+                "cross_scheme_contamination" if out_of_scope_citations else "invalid_citation"
+            )
+            answer = "not found" if language == "English" else "???? ????"
+            citations = []
+
         return AnswerResult(
             answer=answer,
             citations=citations,
@@ -166,6 +190,7 @@ class AnswerGenerator:
             language=language,
             abstained=abstained,
             abstain_reason=abstain_reason,
+            resolved_question=resolved,
         )
     
     def _format_context(
@@ -222,10 +247,14 @@ class AnswerGenerator:
         self,
         chunks: List[Dict[str, Any]],
         mode: Dict[str, Any],
+        force_slugs: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         """Append ordered sections for the highest-ranked schemes."""
         top_count = mode.get("expand_top_schemes", 2)
-        slugs = list(dict.fromkeys(chunk.get("slug") for chunk in chunks if chunk.get("slug")))[:top_count]
+        if force_slugs:
+            slugs = force_slugs[:top_count]
+        else:
+            slugs = list(dict.fromkeys(chunk.get("slug") for chunk in chunks if chunk.get("slug")))[:top_count]
         if not slugs:
             return chunks
 
@@ -285,7 +314,7 @@ class AnswerGenerator:
                 location = cite.get("level") or cite.get("state")
                 location_text = f" | {location}" if location else ""
                 output += (
-                    f"\n[{cite['index']}] {cite['scheme']} ? {cite['section']}"
+                    f"\n[{cite['index']}] {cite['scheme']} — {cite['section']}"
                     f"{location_text} | {cite['url']} | retrieved {cite['retrieved']}"
                 )
         elif not result.abstained:
@@ -300,6 +329,13 @@ class AnswerGenerator:
             output += (
                 "\n\nThe assistant could not find this in the collected scheme documents "
                 f"(best match score {result.best_score:.3f}). Please check the official portal."
+            )
+        elif result.abstain_reason == "invalid_citation":
+            output += "\n\nThe answer cited a passage that was not provided. Please check the official portal."
+        elif result.abstain_reason == "cross_scheme_contamination":
+            output += (
+                "\n\nThe assistant found passages from other schemes but could not verify them "
+                "for the requested scheme. Please check the official portal."
             )
 
         return output

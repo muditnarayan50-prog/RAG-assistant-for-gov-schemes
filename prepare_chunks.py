@@ -88,7 +88,7 @@ def split_text(text, limit=MAX_CHARS):
         parts.append(cur.strip())
     return parts
 
-def chunks_for(s, faq_in_index=True):
+def chunks_for(s, faq_in_index=True, scheme_tags=None):
     where = s["state"] if s["level"].lower().startswith("state") and s["state"] else s["level"]
     short = (s.get("short_title") or "").strip()
     label = s["name"] + (f" ({short})" if short and short.lower() not in s["name"].lower() else "")
@@ -107,10 +107,11 @@ def chunks_for(s, faq_in_index=True):
     if faq_in_index:
         for f in s["faqs"]:
             out.append(("FAQ", f'{header} | Section: FAQ\nQ: {f["question"]}\nA: {f["answer"]}'))
+    tags = (scheme_tags or {}).get(s["slug"], {})
     return [{
         "id": f'{s["slug"]}::{n}', "text": t, "scheme": s["name"], "slug": s["slug"], "section": sec,
         "url": s["url"], "references": s["references"], "level": s["level"], "state": s["state"],
-        "categories": s["categories"], "retrieved": s["scraped_at"][:10],
+        "categories": s["categories"], "tags": tags, "retrieved": s["scraped_at"][:10],
     } for n, (sec, t) in enumerate(out)]
 
 def main():
@@ -127,6 +128,8 @@ def main():
     ap.add_argument("--min-chars", type=int, default=400, help="drop schemes with very little text")
     ap.add_argument("--exclude-faq-from-index", action="store_true",
                     help="keep FAQs out of chunks.json so they can be used as unseen evaluation questions")
+    ap.add_argument("--tags-file", default="data/scheme_tags.json",
+                    help="path to scheme_tags.json to attach tags to chunks")
     a = ap.parse_args()
 
     seen, kept, bad, incomplete, thin = set(), [], 0, 0, 0
@@ -171,8 +174,15 @@ def main():
     if a.limit and len(kept) > a.limit:
         random.Random(a.seed).shuffle(kept); kept = kept[:a.limit]
 
+    scheme_tags = {}
+    if a.tags_file and Path(a.tags_file).exists():
+        try:
+            scheme_tags = json.loads(Path(a.tags_file).read_text(encoding="utf-8"))
+        except Exception:
+            pass
+
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
-    chunks = [c for s in kept for c in chunks_for(s, faq_in_index=not a.exclude_faq_from_index)]
+    chunks = [c for s in kept for c in chunks_for(s, faq_in_index=not a.exclude_faq_from_index, scheme_tags=scheme_tags)]
     evalc = [{"slug": s["slug"], "scheme": s["name"], "question": f["question"], "reference_answer": f["answer"], "url": s["url"]}
              for s in kept for f in s["faqs"]]
     json.dump(chunks, open(out / "chunks.json", "w", encoding="utf8"), ensure_ascii=False, indent=1)

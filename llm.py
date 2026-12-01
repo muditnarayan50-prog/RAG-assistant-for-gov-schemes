@@ -139,10 +139,11 @@ class OpenAICompatibleProvider(LLMProvider):
         
         request_options = {}
         if self.config.reasoning_effort:
-            request_options.update(
-                reasoning_effort=self.config.reasoning_effort,
-                include_reasoning=False,
-            )
+            # Groq-specific fields must be sent in the JSON body when using
+            # the OpenAI Python client; they are not accepted as SDK kwargs.
+            request_options["extra_body"] = {
+                "reasoning_effort": self.config.reasoning_effort,
+            }
 
         response = self.client.chat.completions.create(
             model=self.config.model,

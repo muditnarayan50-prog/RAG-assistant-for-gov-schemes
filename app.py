@@ -99,9 +99,20 @@ def main():
                 "Do not use this mode for sensitive or personal information."
             )
         
-        # Language selection
+        # Language and answer detail selection
         languages = ui_config.get("languages", ["English", "Hindi"])
         language = st.selectbox("Language", languages, index=0)
+        answer_config = config.get("answer", {})
+        detail_options = ["brief", "detailed"]
+        configured_detail = answer_config.get("default_detail", "brief")
+        detail_index = detail_options.index(configured_detail) if configured_detail in detail_options else 0
+        detail = st.radio(
+            "Answer detail",
+            options=detail_options,
+            index=detail_index,
+            format_func=lambda value: "Brief" if value == "brief" else "Detailed",
+            horizontal=True,
+        )
         
         # Show config
         with st.expander("🔧 Current Config"):
@@ -130,24 +141,27 @@ def main():
         ]
         for ex in examples:
             if st.button(ex, key=f"ex_{ex}"):
-                st.session_state.question = ex
+                st.session_state.question_input = ex
     
-    # Question input
-    question = st.text_input(
-        "Your Question",
-        value=st.session_state.get("question", ""),
-        placeholder="e.g., What are the benefits of PM-KISAN scheme?",
-        key="question_input",
-    )
-    
-    # Generate button
-    if st.button("🔍 Get Answer", type="primary", disabled=not question.strip()):
+    # Submitting a form lets Enter trigger the same action as the button.
+    with st.form("question_form"):
+        question = st.text_input(
+            "Your Question",
+            value=st.session_state.get("question", ""),
+            placeholder="e.g., What are the benefits of PM-KISAN scheme?",
+            key="question_input",
+        )
+        submitted = st.form_submit_button("🔍 Get Answer", type="primary")
+
+    if submitted and question.strip():
         with st.spinner("Retrieving and generating answer..."):
             try:
-                result = generator.generate(question.strip(), language)
+                result = generator.generate(question.strip(), language, detail=detail)
                 format_answer_display(result)
             except Exception as exc:
                 st.error(f"Answer generation failed ({provider}): {exc}")
+    elif submitted:
+        st.info("Enter a question to get an answer.")
     
     # Footer
     st.markdown("---")

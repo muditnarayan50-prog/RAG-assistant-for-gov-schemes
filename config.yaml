@@ -14,9 +14,15 @@ index:
   chunks_path: "data/index/chunks.json"
   index_type: "flat"  # flat, ivf, hnsw
 
+# Resolver settings
+resolver:
+  alias_path: "data/scheme_aliases.json"
+  tags_path: "data/scheme_tags.json"
+
 # Retrieval
 retrieval:
   top_k: 8
+  slug_filter_multiplier: 4
   score_threshold: 0.35  # cosine similarity threshold for "not found"
   max_context_chars: 4000  # max chars to send to LLM
 
