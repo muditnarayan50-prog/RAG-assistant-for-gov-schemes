@@ -43,32 +43,38 @@ _COMPARISON_KEYWORDS = frozenset([
 ])
 
 _GROUP_KEYWORD_TO_TAGS: list[tuple[re.Pattern, dict]] = [
-    (re.compile(r"\bfarmer[s]?\b|\bkisan\b|\bagricultur(e|al)\b", re.I),
+    (re.compile(r"\bfarmer[s]?\b|\bkisan\b|\bagricultur(e|al)\b|किसान\w*|\bकृषि\b", re.I),
      {"beneficiary": ["farmers"], "policy_area": ["agriculture"]}),
-    (re.compile(r"\bstudent[s]?\b|\bscholars?ship\b|\beducation\b", re.I),
+    (re.compile(r"\bstudent[s]?\b|\bscholars?ship\b|\beducation\b|छात्र\w*|छात्रवृत्ति|विद्यार्थी\w*|\bशिक्षा\b", re.I),
      {"beneficiary": ["students"], "policy_area": ["education"]}),
-    (re.compile(r"\bwomen?\b|\bgirls?\b|\bmahila\b", re.I),
+    (re.compile(r"\bwomen?\b|\bgirls?\b|\bmahila\b|महिला\w*|लड़की\w*|बालिका\w*", re.I),
      {"beneficiary": ["women"]}),
-    (re.compile(r"\bhealth\b|\bmedical\b|\bhospital\b|\btreatment\b", re.I),
+    (re.compile(r"\bhealth\b|\bmedical\b|\bhospital\b|\btreatment\b|स्वास्थ्य|अस्पताल|इलाज", re.I),
      {"policy_area": ["healthcare"]}),
-    (re.compile(r"\bhousing\b|\bhouse\b|\bawas\b|\bshelter\b", re.I),
+    (re.compile(r"\bhousing\b|\bhouse\b|\bawas\b|\bshelter\b|आवास", re.I),
      {"policy_area": ["housing"]}),
-    (re.compile(r"\bemployment\b|\bjob[s]?\b|\bskill[s]?\b|\brozgar\b", re.I),
+    (re.compile(r"\bemployment\b|\bjob[s]?\b|\bskill[s]?\b|\brozgar\b|रोजगार|नौकरी|कौशल", re.I),
      {"policy_area": ["employment"]}),
-    (re.compile(r"\bSC\b|\bScheduled Caste\b|\bdalit\b", re.I),
+    (re.compile(r"\bSC\b|\bScheduled Caste\b|\bdalit\b|अनुसूचित जाति", re.I),
      {"eligibility_group": ["SC"]}),
-    (re.compile(r"\bST\b|\bScheduled Tribe\b|\btribal\b", re.I),
+    (re.compile(r"\bST\b|\bScheduled Tribe\b|\btribal\b|अनुसूचित जनजाति", re.I),
      {"eligibility_group": ["ST"]}),
-    (re.compile(r"\bOBC\b|\bOther Backward Class\b", re.I),
+    (re.compile(r"\bOBC\b|\bOther Backward Class\b|अन्य पिछड़ा वर्ग|पिछड़ा वर्ग", re.I),
      {"eligibility_group": ["OBC"]}),
     (re.compile(r"\bEWS\b|\beconomically weaker\b", re.I),
      {"eligibility_group": ["EWS"]}),
     (re.compile(r"\bBPL\b|\bbelow poverty\b|\bpoverty line\b", re.I),
      {"eligibility_group": ["BPL"]}),
-    (re.compile(r"\bsenior citizen[s]?\b|\belderly\b|\bold age\b|\bvridha\b", re.I),
+    (re.compile(r"\bsenior citizen[s]?\b|\belderly\b|\bold age\b|\bvridha\b|वरिष्ठ नागरिक\w*|\bवृद्ध\w*|\bबुजुर्ग\w*", re.I),
      {"beneficiary": ["senior-citizens"]}),
-    (re.compile(r"\bdisabilit\b|\bPWD\b|\bdifferently.?abled\b|\bviklang\b", re.I),
+    (re.compile(
+        r"\bdisabilit\w*\b|\bdisabled\b|\bPWD\b|\bdifferently.?abled\b"
+        r"|\bhandicapped\b|\bviklang\b|दिव्यांग\w*|विकलांग\w*",
+        re.I,
+    ),
      {"eligibility_group": ["differently-abled"]}),
+    (re.compile(r"\bspecial needs?\b|\bCWSN\b|\bdivyang(?:jan)?\b|विशेष आवश्यकता\w*", re.I),
+     {"beneficiary": ["children"], "eligibility_group": ["differently-abled"]}),
     (re.compile(r"\bfisher(man|men|folk|ies)\b|\bmachhua\b", re.I),
      {"beneficiary": ["fishermen"]}),
     (re.compile(r"\bartisan[s]?\b|\bcraft(sman|smen)?\b|\bweaver[s]?\b", re.I),
@@ -77,12 +83,46 @@ _GROUP_KEYWORD_TO_TAGS: list[tuple[re.Pattern, dict]] = [
      {"beneficiary": ["entrepreneurs"]}),
 ]
 
-# Phrases that signal "looking for a list/options" rather than a named scheme
+# Phrases that signal "looking for a list/options" rather than a named scheme.
+# Besides "schemes for ...", cover common list-intent forms such as
+# "what/which schemes ...", "schemes that provide ...", and Hindi
+# "कौन सी ... योजना" / "... के लिए योजना ..." word orders.
 _BROAD_PHRASES = re.compile(
-    r"\bschemes?\s+for\b|\byojana(?:s|en)?\s+for\b|\bwhich\s+schemes?\b"
-    r"|\blist\s+of\s+schemes?\b|\bkaunsi\s+yojana\b|\bkoi\s+yojana\b",
+    r"\bschemes?\b[^?.!]*\bfor\b|\byojana(?:s|en)?\b[^?.!]*\bfor\b"
+    r"|\b(?:which|what)\s+schemes?\b|\blist\s+of\s+schemes?\b"
+    r"|\bschemes?\s+(?:that|which|who)\b"
+    r"|\bschemes?\s+(?:that\s+|which\s+|who\s+)?"
+    r"(?:help|support|assist|provid|benefit|serv)\w*\b"
+    r"|\b(?:any|some|more)\s+schemes?\b"
+    r"|\b(?:assistance|support|benefits?|help|programs?)\b[^?.!]*\b(?:for|to)\b"
+    r"|\bkaun\s+si\s+yojana\b|\bkaunsi\s+yojana\b|\bkoi\s+yojana\b"
+    r"|\bkya\s+koi\s+yojana\b"
+    r"|कौन\s*सी\b[^?.!]*?योजना\w*"
+    r"|कौन\s*सा\b[^?.!]*?योजना\w*"
+    r"|योजना\w*[^?.!]*?(?:के\s+लिए|हेतु)\b"
+    r"|(?:के\s+लिए|हेतु)\b[^?.!]*?योजना\w*"
+    r"|\byojana\w*\b[^?.!]*?\b(?:ke\s+liye|hetu)\b"
+    r"|\b(?:ke\s+liye|hetu)\b[^?.!]*?\byojana\w*"
+    r"|योजना\w*\s+(?:बताइए|बताएं|बताइये|बताओ|सुनाइए|सुझाएं|उपलब्ध)"
+    r"|\byojana\w*\s+(?:batao|bataiye|bataye|batayen|uplabdh)\b",
     re.I,
 )
+
+# Aliases that describe a category rather than a specific scheme. They must
+# not capture an otherwise ambiguous question just because they appear in the
+# generated alias table.
+_GENERIC_ALIASES = frozenset({
+    "scheme", "yojana", "yojna",
+    "pension", "pension scheme", "pension yojana",
+    "housing", "housing scheme", "awas", "awas yojana",
+    "farmer", "farmers", "farmer scheme", "kisan", "kisan scheme",
+    "kisan yojana", "financial assistance", "financial assistance scheme",
+    "scholarship", "scholarship scheme", "education scheme",
+    "health scheme", "insurance scheme", "loan scheme",
+    "employment scheme", "women scheme", "mahila yojana",
+    "old age pension", "old age pension scheme", "disability scheme",
+    "special need", "special needs",
+})
 
 
 _HINDI_SCHEME_TERMS: dict[str, str] = {
@@ -135,8 +175,8 @@ class SchemeResolver:
         alias_path: str = "data/scheme_aliases.json",
         tags_path: str = "data/scheme_tags.json",
     ) -> None:
-        self._aliases = self._load_json(alias_path)
-        self._tags = self._load_json(tags_path)
+        self._aliases = self._load_json(alias_path, "alias")
+        self._tags = self._load_json(tags_path, "tag")
 
     # ------------------------------------------------------------------
     # Public API
@@ -159,13 +199,21 @@ class SchemeResolver:
         if result:
             return result
 
-        # 2. Single named scheme — highest priority after comparison.
+        # 2. Broad-list phrasing takes precedence when a recognized group is present.
+        #    This prevents aliases such as "special needs" from collapsing a
+        #    beneficiary-group question into one scheme.
+        if _BROAD_PHRASES.search(question):
+            result = self._check_broad_group(question)
+            if result:
+                return result
+
+        # 3. Single named scheme — highest priority after comparison.
         #    If the user named a scheme, don't fall through to broad_group.
         result = self._check_named_scheme(q_norm)
         if result:
             return result
 
-        # 3. Broad group / topic — only when no specific scheme was identified
+        # 4. Broad group / topic — only when no specific scheme was identified
         result = self._check_broad_group(question)
         if result:
             return result
@@ -197,11 +245,17 @@ class SchemeResolver:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _load_json(path: str) -> dict:
+    def _load_json(path: str, description: str) -> dict:
         p = Path(path)
         if not p.exists():
-            return {}
-        return json.loads(p.read_text(encoding="utf-8"))
+            raise FileNotFoundError(
+                f"Scheme {description} file not found: {p}. "
+                "Restore the resolver artifacts or update config.yaml."
+            )
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError(f"Scheme {description} file must contain a JSON object: {p}")
+        return data
 
     def _check_comparison(self, q_norm: str) -> Optional[ResolvedQuestion]:
         """Return COMPARISON if two or more scheme names found with comparison keywords."""
@@ -210,6 +264,8 @@ class SchemeResolver:
             return None
         matched: set[str] = set()
         for alias, slug in self._aliases.items():
+            if alias in _GENERIC_ALIASES:
+                continue
             if alias in q_norm:
                 matched.add(slug)
                 if len(matched) >= 4:
@@ -231,6 +287,8 @@ class SchemeResolver:
         """
         # Aliases are stored sorted longest-first (see build_aliases.py)
         for alias, slug in self._aliases.items():
+            if alias in _GENERIC_ALIASES:
+                continue
             word_count = len(alias.split())
             if word_count >= 4:
                 # Long alias: substring is specific enough

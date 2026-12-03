@@ -10,6 +10,8 @@ from pathlib import Path
 import yaml
 
 from retrieve import retrieve
+from discovery import DiscoveredScheme, get_discovery_config
+from discover import discover_schemes
 from llm import LLMProvider, get_default_provider, create_provider
 from resolve import SchemeResolver, QuestionType, ResolvedQuestion
 
@@ -26,6 +28,31 @@ class AnswerResult:
     abstained: bool = False
     abstain_reason: Optional[str] = None
     resolved_question: Optional[ResolvedQuestion] = None
+    answer_mode: str = "direct"
+    discovered_schemes: Optional[List[DiscoveredScheme]] = None
+
+
+def _not_found_text(language: str) -> str:
+    """Return the localized abstention text."""
+    return "नहीं मिला" if language == "Hindi" else "not found"
+
+
+def resolve_question_scope(
+    resolver: SchemeResolver,
+    question: str,
+) -> tuple[ResolvedQuestion, Optional[set[str]]]:
+    """Resolve a question and derive its retrieval scope in one place."""
+    resolved = resolver.resolve(question)
+    slug_filter = None
+    if resolved.question_type == QuestionType.NAMED_SCHEME:
+        slug_filter = {resolved.slug} if resolved.slug else None
+    elif resolved.question_type == QuestionType.COMPARISON:
+        slug_filter = resolved.candidate_slugs or None
+    elif resolved.question_type == QuestionType.BROAD_GROUP and resolved.matched_tags:
+        candidate_slugs = resolver.slugs_for_tags(resolved.matched_tags)
+        if candidate_slugs:
+            slug_filter = candidate_slugs
+    return resolved, slug_filter
 
 
 class AnswerGenerator:
@@ -55,6 +82,8 @@ class AnswerGenerator:
         self.score_threshold = config["retrieval"]["score_threshold"]
         self.config = config
         self.answer_config = config.get("answer", {})
+        self.discovery_config = get_discovery_config(config_path)
+        self.discovery_enabled = self.discovery_config["enabled"]
         self._indexed_chunks: Optional[List[Dict[str, Any]]] = None
 
         # Scheme Resolver for routing and preventing cross-scheme contamination
@@ -83,28 +112,29 @@ class AnswerGenerator:
         mode = self.answer_config.get(detail, {})
 
         # 1. Resolve question BEFORE retrieval to determine scheme/tag boundary
-        resolved = self.resolver.resolve(question)
-        slug_filter = None
-        if resolved.question_type == QuestionType.NAMED_SCHEME:
-            slug_filter = {resolved.slug} if resolved.slug else None
-        elif resolved.question_type == QuestionType.COMPARISON:
-            slug_filter = resolved.candidate_slugs if resolved.candidate_slugs else None
-        elif resolved.question_type == QuestionType.BROAD_GROUP and resolved.matched_tags:
-            candidate_slugs = self.resolver.slugs_for_tags(resolved.matched_tags)
-            if candidate_slugs:
-                slug_filter = candidate_slugs
+        resolved, slug_filter = resolve_question_scope(self.resolver, question)
+        if (
+            self.discovery_enabled
+            and resolved.question_type == QuestionType.BROAD_GROUP
+        ):
+            return self._generate_discovery_answer(
+                question, language, detail, mode, resolved, slug_filter
+            )
 
-        # 2. Retrieve relevant chunks with slug filter
+        # 2. Retrieve relevant chunks with slug filter and diversification for broad-group queries
         chunks, best_score = retrieve(
             question,
             config_path=self.config_path,
             slug_filter=slug_filter,
+            rerank=resolved.question_type == QuestionType.NAMED_SCHEME,
+            diversify=resolved.question_type == QuestionType.BROAD_GROUP,
+            section_aware=resolved.question_type == QuestionType.BROAD_GROUP,
         )
         
         # Check if we have sufficient retrieval confidence
         if best_score < self.score_threshold or not chunks:
             return AnswerResult(
-                answer="not found" if language == "English" else "नहीं मिला",
+                answer=_not_found_text(language),
                 citations=[],
                 best_score=best_score,
                 retrieved_chunks=len(chunks),
@@ -178,8 +208,12 @@ class AnswerGenerator:
             abstain_reason = (
                 "cross_scheme_contamination" if out_of_scope_citations else "invalid_citation"
             )
-            answer = "not found" if language == "English" else "???? ????"
+            answer = _not_found_text(language)
             citations = []
+        elif not abstained and not citations:
+            abstained = True
+            abstain_reason = "missing_citation"
+            answer = _not_found_text(language)
 
         return AnswerResult(
             answer=answer,
@@ -193,6 +227,315 @@ class AnswerGenerator:
             resolved_question=resolved,
         )
     
+    def _get_discovery_artifacts(self):
+        """Reuse the retrieval module's cached dense artifacts lazily."""
+        from retrieve import _get_cached_index_chunks, _get_model
+
+        index, chunks, build_info = _get_cached_index_chunks(
+            self.config, self.config_path
+        )
+        model = _get_model(
+            self.config, self.config_path, build_info.get("max_seq_length")
+        )
+        return index, chunks, model
+
+    def _generate_discovery_answer(
+        self,
+        question: str,
+        language: str,
+        detail: str,
+        mode: Dict[str, Any],
+        resolved: ResolvedQuestion,
+        allowed_slugs: Optional[set[str]],
+    ) -> AnswerResult:
+        """Generate a scheme list whose citations cannot cross scheme boundaries."""
+        index, chunks, model = self._get_discovery_artifacts()
+        seed_slugs = set(allowed_slugs) if allowed_slugs else None
+        discovery = discover_schemes(
+            question,
+            allowed_slugs=None,
+            seed_slugs=seed_slugs,
+            index=index,
+            chunks=chunks,
+            model=model,
+            config=self.config,
+            scope_source="reviewed_tags+global" if seed_slugs else "global",
+        )
+        schemes = discovery.schemes[:self.discovery_config["max_schemes"]]
+        passages_per_scheme = self.discovery_config["passages_per_scheme"]
+        ordered_chunks = [
+            dict(passage)
+            for scheme in schemes
+            for passage in scheme.passages[:passages_per_scheme]
+        ]
+        best_score = max((scheme.score for scheme in schemes), default=0.0)
+        discovery_answer_config = self.answer_config.get("discovery", {})
+        use_llm = discovery_answer_config.get("use_llm", False)
+
+        if use_llm:
+            context, context_chunks = self._pack_discovery_context(
+                schemes,
+                passages_per_scheme,
+                self.discovery_config["max_context_chars"],
+            )
+        else:
+            # Deterministic lists do not need an LLM context budget. Keep one
+            # citation-bearing passage per scheme so every discovered scheme is
+            # represented, then include additional passages for traceability.
+            context_chunks = ordered_chunks
+
+        citations_by_slug = {}
+        for index, chunk in enumerate(context_chunks, start=1):
+            citations_by_slug.setdefault(chunk.get("slug"), []).append(index)
+        citations_by_slug = {
+            scheme.slug: citations_by_slug[scheme.slug]
+            for scheme in schemes
+            if scheme.slug in citations_by_slug
+        }
+        if not citations_by_slug:
+            return AnswerResult(
+                answer=_not_found_text(language),
+                citations=[],
+                best_score=best_score,
+                retrieved_chunks=len(ordered_chunks),
+                provider=self.provider_name,
+                language=language,
+                abstained=True,
+                abstain_reason="low_score",
+                resolved_question=resolved,
+                answer_mode="list",
+                discovered_schemes=[],
+            )
+
+        if use_llm:
+            response_instructions = self._discovery_response_instructions(
+                detail,
+                int(discovery_answer_config.get("max_words", 250)),
+            )
+            try:
+                answer = self.llm.generate_with_citations(
+                    question,
+                    context,
+                    language,
+                    response_instructions=response_instructions,
+                    num_predict=int(discovery_answer_config.get("num_predict", 500)),
+                )
+                cited_numbers = self._validate_discovery_answer(
+                    answer,
+                    schemes,
+                    citations_by_slug,
+                    len(context_chunks),
+                )
+            except Exception:
+                cited_numbers = set()
+        else:
+            cited_numbers = set()
+
+        if cited_numbers:
+            citations = self._citations_for_numbers(context_chunks, cited_numbers)
+        else:
+            answer, cited_numbers = self._deterministic_discovery_list(
+                schemes, citations_by_slug
+            )
+            citations = self._citations_for_numbers(context_chunks, cited_numbers)
+
+        return AnswerResult(
+            answer=answer,
+            citations=citations,
+            best_score=best_score,
+            retrieved_chunks=len(ordered_chunks),
+            provider=self.provider_name,
+            language=language,
+            abstained=False,
+            abstain_reason=None,
+            resolved_question=resolved,
+            answer_mode="list",
+            discovered_schemes=schemes,
+        )
+
+    def _pack_discovery_context(
+        self,
+        schemes: List[DiscoveredScheme],
+        passages_per_scheme: int,
+        max_context_chars: int,
+    ) -> tuple[str, List[Dict[str, Any]]]:
+        """Give every scheme one passage before adding extra passages."""
+        first_passages = []
+        extra_passages = []
+        for scheme in schemes:
+            passages = scheme.passages[:passages_per_scheme]
+            if not passages:
+                continue
+            first_passages.append(dict(passages[0]))
+            extra_passages.extend(dict(passage) for passage in passages[1:])
+        return self._format_discovery_context(
+            first_passages + extra_passages,
+            max_context_chars,
+        )
+
+    def _format_discovery_context(
+        self, chunks: List[Dict[str, Any]], max_chars: int
+    ) -> tuple[str, List[Dict[str, Any]]]:
+        """Format a bounded context, renumbering retained passages sequentially."""
+        chunks = self._add_chunk_locations(chunks)
+        context_parts = []
+        included_chunks = []
+        separator = "\n\n---\n\n"
+        total_chars = 0
+        for chunk in chunks:
+            index = len(included_chunks) + 1
+            location = chunk.get("level") or chunk.get("state") or "Unknown"
+            chunk_text = (
+                f"[{index}] {chunk['scheme']} ({location}), {chunk['section']}: "
+                f"URL: {chunk['url']} | Retrieved: {chunk['retrieved']}\n"
+                f"{chunk['text']}"
+            )
+            added_chars = len(chunk_text) + (len(separator) if included_chunks else 0)
+            if total_chars + added_chars > max_chars:
+                continue
+            context_parts.append(chunk_text)
+            included_chunks.append(chunk)
+            total_chars += added_chars
+        return separator.join(context_parts), included_chunks
+
+    @staticmethod
+    def _discovery_citations_by_slug(
+        schemes: List[DiscoveredScheme],
+        context_chunks: List[Dict[str, Any]],
+    ) -> Dict[str, List[int]]:
+        """Map each scheme to the citation numbers that survived context budgeting."""
+        citations_by_slug: Dict[str, List[int]] = {}
+        for index, chunk in enumerate(context_chunks, start=1):
+            citations_by_slug.setdefault(chunk.get("slug"), []).append(index)
+        return {
+            scheme.slug: citations_by_slug[scheme.slug]
+            for scheme in schemes
+            if scheme.slug in citations_by_slug
+        }
+
+    @staticmethod
+    def _bullet_names_scheme(bullet: str, slug: str, scheme_name: str) -> bool:
+        """Match an official scheme name without assuming a language."""
+        def normalize(value: str) -> str:
+            return " ".join(re.sub(r"[^\w]+", " ", value.lower()).split())
+
+        normalized_bullet = normalize(bullet)
+        normalized_name = normalize(scheme_name)
+        normalized_slug = normalize(slug.replace("-", " "))
+        return (
+            bool(normalized_name) and normalized_name in normalized_bullet
+        ) or (bool(normalized_slug) and normalized_slug in normalized_bullet)
+
+    @staticmethod
+    def _validate_discovery_answer(
+        answer: str,
+        schemes: List[DiscoveredScheme],
+        citations_by_slug: Dict[str, List[int]],
+        context_size: int,
+    ) -> set[int]:
+        """Return valid citations or an empty set for an unusable list answer."""
+        lines = answer.splitlines()
+        bullets = [
+            line.strip()
+            for line in lines
+            if re.match(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)", line)
+        ]
+        if not bullets:
+            return set()
+        # Every citation must belong to a bullet, and every non-empty line must
+        # be a bullet. This prevents an uncited claim or a cross-scheme citation
+        # in a paragraph from bypassing the per-scheme checks below.
+        if any(
+            line.strip() and not re.match(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)", line)
+            for line in lines
+        ):
+            return set()
+
+        cited_schemes = set()
+        all_cited_numbers = set()
+        for bullet in bullets:
+            cited_numbers = {int(number) for number in re.findall(r"\[(\d+)\]", bullet)}
+            if (
+                not cited_numbers
+                or any(number < 1 or number > context_size for number in cited_numbers)
+            ):
+                return set()
+            matching_slugs = {
+                slug
+                for slug, valid_numbers in citations_by_slug.items()
+                if cited_numbers <= set(valid_numbers)
+            }
+            if len(matching_slugs) != 1:
+                return set()
+            cited_slug = matching_slugs.pop()
+            scheme_name = next(
+                scheme.scheme for scheme in schemes if scheme.slug == cited_slug
+            )
+            if not AnswerGenerator._bullet_names_scheme(
+                bullet, cited_slug, scheme_name
+            ):
+                return set()
+            cited_schemes.add(cited_slug)
+            all_cited_numbers.update(cited_numbers)
+        if cited_schemes != set(citations_by_slug):
+            return set()
+        return all_cited_numbers
+
+    @staticmethod
+    def _deterministic_discovery_list(
+        schemes: List[DiscoveredScheme],
+        citations_by_slug: Dict[str, List[int]],
+    ) -> tuple[str, set[int]]:
+        """List scheme names only, avoiding facts unsupported by the passages."""
+        bullets = []
+        cited_numbers = set()
+        for scheme in schemes:
+            numbers = citations_by_slug.get(scheme.slug, [])
+            if not numbers:
+                continue
+            citations = " ".join(f"[{number}]" for number in numbers)
+            location = scheme.state or scheme.level
+            label = f"{scheme.scheme} ({location})" if location else scheme.scheme
+            section = scheme.sections[0] if scheme.sections else "Details"
+            bullets.append(f"- {label} — {section} {citations}")
+            cited_numbers.update(numbers)
+        return "\n".join(bullets), cited_numbers
+
+    @staticmethod
+    def _citations_for_numbers(
+        context_chunks: List[Dict[str, Any]], cited_numbers: set[int]
+    ) -> List[Dict[str, Any]]:
+        """Build source metadata in displayed citation-number order."""
+        return [
+            {
+                "index": i + 1,
+                "slug": chunk.get("slug"),
+                "scheme": chunk["scheme"],
+                "section": chunk["section"],
+                "level": chunk.get("level"),
+                "state": chunk.get("state"),
+                "url": chunk["url"],
+                "retrieved": chunk["retrieved"],
+                "score": chunk["score"],
+            }
+            for i, chunk in enumerate(context_chunks)
+            if i + 1 in cited_numbers
+        ]
+
+    @staticmethod
+    def _discovery_response_instructions(detail: str, max_words: int) -> str:
+        """Request a short, language-aware list with per-scheme citations."""
+        instructions = (
+            f"Return a short list using no more than {max_words} words, with one bullet per scheme. "
+            "Include every scheme from the context; do not stop after only a few schemes. "
+            "Name each scheme exactly as it appears in its passage. Cite every scheme's bullet, "
+            "using only passage numbers belonging to that scheme; never cite another scheme's passage. "
+            "Use only supported facts, use no outside knowledge, and answer in the question's language."
+        )
+        if detail == "detailed":
+            return instructions + " Include a concise supported detail in each bullet when available."
+        return instructions + " Keep each bullet to the scheme name and a brief supported description."
+
     def _format_context(
         self, chunks: List[Dict[str, Any]], max_chars: int = 4000
     ) -> tuple[str, List[Dict[str, Any]]]:
@@ -211,7 +554,9 @@ class AnswerGenerator:
             chunk_text = f"{citation}\n{chunk['text']}"
             
             if total_chars + len(chunk_text) > max_chars:
-                break
+                # Skip an oversized passage rather than hiding all later
+                # evidence that might fit in the remaining context budget.
+                continue
             
             context_parts.append(chunk_text)
             included_chunks.append(chunk)
@@ -252,7 +597,7 @@ class AnswerGenerator:
         """Append ordered sections for the highest-ranked schemes."""
         top_count = mode.get("expand_top_schemes", 2)
         if force_slugs:
-            slugs = force_slugs[:top_count]
+            slugs = sorted(force_slugs)[:top_count]
         else:
             slugs = list(dict.fromkeys(chunk.get("slug") for chunk in chunks if chunk.get("slug")))[:top_count]
         if not slugs:
@@ -336,6 +681,11 @@ class AnswerGenerator:
             output += (
                 "\n\nThe assistant found passages from other schemes but could not verify them "
                 "for the requested scheme. Please check the official portal."
+            )
+        elif result.abstain_reason == "missing_citation":
+            output += (
+                "\n\nThe answer did not cite a provided passage. "
+                "Please check the official portal."
             )
 
         return output

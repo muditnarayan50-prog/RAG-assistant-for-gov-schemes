@@ -21,8 +21,35 @@ resolver:
 
 # Retrieval
 retrieval:
+  mode: "dense"  # dense or hybrid; hybrid remains opt-in until accepted
   top_k: 8
-  slug_filter_multiplier: 4
+  slug_filter_multiplier: 4  # legacy; scoped retrieval now ranks all eligible rows
+  scoped_dense_strategy: "faiss_selector"  # exact, faiss_selector, lazy_scope_index
+  dense_candidates: 40
+  lexical_candidates: 40
+  final_candidates: 30
+  fusion: "rrf"
+  rrf_constant: 60
+  lexical_index_path: "data/index/lexical.sqlite3"
+  section_priority:
+    enabled: false  # opt-in for broad retrieval until evaluation
+    benefits: ["Benefits"]
+    eligibility: ["Eligibility"]
+    documents: ["Documents required"]
+    application: ["How to apply"]
+    overview: ["Overview"]
+  discovery:
+    enabled: true  # broad scheme discovery; returns up to 10 distinct schemes
+    candidate_passages: 200
+    max_schemes: 10
+    passages_per_scheme: 2
+    min_schemes: 5
+    max_context_chars: 8000
+  reranker:
+    enabled: true  # used for named-scheme queries only; set false to roll back
+    model_name: "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1"
+    device: "cpu"
+    batch_size: 8
   score_threshold: 0.35  # cosine similarity threshold for "not found"
   max_context_chars: 4000  # max chars to send to LLM
 
@@ -39,6 +66,10 @@ answer:
     num_predict: 500
     max_context_chars: 6000
     expand_top_schemes: 1
+  discovery:
+    use_llm: false  # deterministic scheme list; true enables slower generated summaries
+    max_words: 250
+    num_predict: 500
 
 # LLM Providers
 llm:
