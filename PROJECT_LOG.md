@@ -304,3 +304,141 @@ The routing and citation changes **reduced cross-scheme contamination risk; not 
 - Run full retrieval-only evaluation with human-verified passage relevance labels; re-run the answer sample after routing changes.
 - Investigate Ollama memory use and verify repeated local answers without an out-of-memory failure.
 - Capture presentation screenshots and collect stakeholder feedback if available.
+
+---
+
+## Progress Update — 2026-12-03: Scoped Hybrid Retrieval and Reranker Prototype
+
+### Implemented and verified
+
+- Added `retrieval_artifacts.py` to validate FAISS row count, build model, chunk count, and ordered ID/text fingerprints before retrieval.
+- Added stable chunk IDs to retrieval results, config-path-aware caches, and build-time query sequence length.
+- Replaced global-top-k-then-filter for scoped queries with FAISS `IDSelectorBatch` over all eligible rows. Empty scope stays empty; `None` remains global.
+- Added generic-alias suppression, broad-phrase precedence, Hindi beneficiary-group patterns, and clear failures for missing resolver artifacts.
+- Added `build_lexical_index.py` and a fingerprinted SQLite FTS5 sidecar. The real sidecar has 30,928 chunks, is about 40.9 MB, and passes `--check` against fingerprint `ff46753f...cc231`.
+- Added scoped lexical retrieval, equal-weight RRF, and `dense` / `lexical` / `hybrid` evaluation modes. Dense remains the default and rollback path.
+- Added `rerank.py` with lazy `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1`, batching, metadata preservation, and explicit failure fallback. `retrieval.reranker.enabled` remains `false`.
+- Reworked `evaluate.py` for passage-level Recall@k, MRR, nDCG@k, scope metrics, nearest-rank p95, dry-run validation, and separate answer metrics. Retrieval evaluation uses the same resolver scope as production.
+- Added uncited-answer rejection, corrected the Hindi `नहीं मिला` fallback, made detailed comparison expansion deterministic, and made context construction skip oversized passages instead of hiding later evidence.
+- Current automated suite: **77 passed**. `py_compile` and `git diff --check` completed without errors (only Git LF/CRLF warnings).
+
+### Measured results and limitations
+
+- Scoped strategy prototype on 30 draft queries: FAISS selector matched exact rankings on all queries; mean latency 4.17 ms, p50 3.78 ms, p95 5.68 ms, with 0.09 MB maximum observed RSS delta. This is a retrieval-only prototype, not an end-to-end benchmark.
+- Provisional 70-question development comparison on **unreviewed draft labels**: dense Recall@5 0.675 / MRR 0.581; lexical 0.521 / 0.356; hybrid 0.653 / 0.470. Hybrid did not beat dense and remains opt-in.
+- Approved reranker benchmark on 12 named-scheme draft queries, five measured runs per query: GTE Recall@5 0.958, MRR 0.944, nDCG@5 0.913, about 11.0 s per 30-pair query; mMiniLMv2 Recall@5 0.958, MRR 0.917, nDCG@5 0.900, about 0.36 s per 30-pair query. Fresh-process peak RSS was about 1.41 GB and 1.29 GB respectively. mMiniLMv2 was selected for implementation because of its CPU latency/memory tradeoff.
+- These are draft-label, small-sample measurements. They do not establish final accuracy, broad-group coverage, or the 20-second end-to-end NFR. The existing local LLM baseline remains much slower than that target.
+
+### Artifacts awaiting review
+
+- `data/eval_accuracy_draft.jsonl` and `data/eval_accuracy_review.md`: 100 draft questions (50 English, 50 Hindi; 70 development, 30 held out), not human-verified.
+- `data/scheme_tags_review_draft.json` and `data/scheme_tags_review.md`: 10 proposed tag records, all unreviewed. Production `scheme_tags.json` was not changed.
+- `data/eval_results/reranker_benchmark.json`, `reranker_memory_gte.json`, `reranker_memory_mminilm.json`, and `reranker_candidates.json` contain the provisional model-selection evidence.
+
+### Remaining work
+
+- Review/correct the draft evaluation labels and tag subset; only then run a valid baseline and hybrid/reranker comparison.
+- Keep dense as default unless reviewed development evidence supports a change; evaluate held-out data only on frozen configurations.
+- Finish final answer/rollout verification, including provider-failure handling and clean-install artifact checks.
+- Investigate local LLM latency/memory separately; retrieval improvements do not resolve the observed Ollama OOM risk.
+
+---
+
+## Progress Update — 2026-12-03: Reviewed Evaluation and Selective Reranker Rollout
+
+### Reviewed artifacts
+
+- Promoted the user-reviewed 100-question set to `data/eval_accuracy.jsonl`; records now carry `review_status: "reviewed"` and `human_verified: true`.
+- Merged the user-reviewed tag values from `data/scheme_tags_review.md` into `data/scheme_tags.json`, preserving a backup at `data/scheme_tags.backup-before-review-merge.json`. The PMMVY and BDPS edits in the review file were preserved.
+- Broad-group routing now returns the approved scheme pairs, including Hindi queries and the special-needs case.
+
+### Development comparison
+
+On the reviewed 70-question development split:
+
+| Mode | Recall@5 | MRR | nDCG@5 | Hit rate |
+|---|---:|---:|---:|---:|
+| Dense | 0.754 | 0.657 | 0.646 | 0.873 |
+| Lexical | 0.561 | 0.380 | 0.396 | 0.683 |
+| Hybrid | 0.725 | 0.547 | 0.553 | 0.857 |
+| Hybrid + reranker | 0.757 | 0.707 | 0.703 | 0.841 |
+| Dense + reranker | 0.757 | 0.707 | 0.703 | 0.841 |
+| **Selective reranker (named only)** | **0.788** | **0.756** | **0.738** | **0.889** |
+
+The reranker substantially improved named-scheme rankings but reduced broad-group and comparison rankings. Dense+reranker and hybrid+reranker produced identical metrics on this set, so lexical fusion did not add a measured gain once reranking was applied. The selected architecture is therefore **dense retrieval with reranking only for named-scheme questions**; broad, comparison, ambiguous, and unanswerable questions stay on the dense path.
+
+### Frozen held-out comparison
+
+The 30-question held-out split was run once for the frozen dense baseline and the selective configuration:
+
+| Mode | Recall@5 | MRR | nDCG@5 | Hit rate |
+|---|---:|---:|---:|---:|
+| Dense | 0.728 | 0.646 | 0.623 | 0.926 |
+| **Selective reranker** | **0.802** | **0.677** | **0.691** | **0.926** |
+
+Named-scheme Recall@5 improved from 0.861 to 0.972, MRR from 0.835 to 0.881, and nDCG@5 from 0.789 to 0.890. Broad, comparison, ambiguous, and unanswerable groups were unchanged. Foreign-scheme passage rate was unchanged at 0.081.
+
+### Rollout state
+
+- `retrieval.mode` remains `dense`.
+- `retrieval.reranker.enabled` is now `true`, but `answer.py` and `evaluate.py` pass `rerank=True` only for `NAMED_SCHEME`; other question types pass `False`.
+- Direct callers of `retrieve()` can override with `rerank=True/False`; `None` uses the config default.
+- Rollback: set `retrieval.reranker.enabled: false`.
+- The selected reranker is `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1`; the model is cached locally after first use.
+- Current automated suite: **84 passed** before the final documentation update; rerun after any further change.
+
+---
+
+## Progress Update — 2026-12-03: Broad Discovery v2
+
+### Implemented
+
+- Added `discovery.py` config/typed contracts and `discover.py` scheme-first retrieval.
+- Added `retrieval_ranking.py` scheme diversification and section-priority helpers.
+- Added broad intent/resolver fixes for assistance/support/benefits phrasing and Hindi group patterns.
+- Added `answer.discovery.use_llm: false` deterministic scheme lists with per-scheme citations. The optional LLM path remains available but is not the default.
+- Added discovery evaluation semantics and metrics (`distinct_schemes_returned`, `allowed_scheme_coverage_at_n`, citation validity, answer-mode accuracy).
+- Added seed-plus-global discovery: reviewed schemes are guaranteed a slot, then global retrieval fills the list to 10.
+- Added two-pass context packing for the optional LLM path: one passage per scheme before extra passages.
+- Added regression coverage for broad intent, scheme diversity, section priority, context budgeting, citation validation, and discovery metrics.
+
+### Development retrieval comparison
+
+| Metric | Previous broad path | Discovery |
+|---|---:|---:|
+| Mean distinct schemes returned | 4.19 | **10.00** |
+| Allowed-scheme coverage@10 | 0.90 | 0.90 |
+| Relevant-passage hit rate | 0.90 | 0.90 |
+| Mean retrieval latency | 104 ms | 102 ms |
+
+### Live answer/citation sample
+
+Four English/Hindi questions were run through the deterministic discovery answer path:
+
+- 10 scheme bullets per answer.
+- Citation validity 1.0.
+- Answer-mode accuracy 1.0.
+- No operational errors.
+- Mean latency 0.75 s; median 0.107 s; p95 2.68 s.
+
+The earlier LLM-written discovery path took about 90–160 seconds per answer and listed only 5–6 of 10 schemes, so the deterministic list is now the default. `answer.discovery.use_llm: true` re-enables the slower generated-summary path.
+
+### Current configuration
+
+- `retrieval.discovery.enabled: true` with `max_schemes: 10`.
+- `answer.discovery.use_llm: false`.
+- Named-scheme reranking remains enabled and unchanged.
+- Section-priority experiment remains disabled by default; discovery does not depend on it.
+- Draft tag candidates and draft discovery questions remain unreviewed and were not merged.
+
+### Verification
+
+- Full test suite after the changes: **221 passed**.
+- Playwright UI check showed 10 distinct disability-related schemes with citations in the visible browser.
+
+### Remaining work
+
+- Review/merge the draft tag candidates and discovery evaluation labels.
+- Run the 8 heldout discovery questions after labels are reviewed.
+- Decide whether the deterministic metadata list is sufficient or whether a faster/better summary model is worth evaluating.
+- Continue the separate local-LLM latency and memory work; discovery avoids the LLM for broad lists, but named answers still depend on Ollama.

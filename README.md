@@ -33,8 +33,16 @@ flowchart TD
 
 The prebuilt search index is not in this repo because of its size. Download it first:
 
-1. Download `gov-schemes-data.zip` from [Google Drive] https://drive.google.com/file/d/1rWJnjgJ32cNJHfxtQvvd722taMiqZz9r/view?usp=sharing.
-2. Unzip it inside the project folder so you end up with `data/index/faiss.index` and `data/index/chunks.json`.
+1. Download `gov-schemes-data.zip` from [Google Drive](https://drive.google.com/file/d/1rWJnjgJ32cNJHfxtQvvd722taMiqZz9r/view?usp=sharing).
+2. Unzip it inside the project folder so you end up with `data/index/faiss.index`, `data/index/chunks.json`, and `data/index/build_info.json`.
+3. Make sure `data/scheme_aliases.json` and `data/scheme_tags.json` are present. The resolver now fails clearly instead of silently disabling scheme routing when they are missing. If you have `data/schemes_clean.json`, regenerate them with:
+
+```powershell
+python scratch/build_aliases.py
+python scratch/seed_tags.py
+```
+
+`seed_tags.py` marks every tag `reviewed: false`; reviewed tags improve broad-discovery seed coverage, but unreviewed tags are never used as routing facts. Broad discovery can still fill the remaining slots from global retrieval.
 
 Then:
 
@@ -82,11 +90,18 @@ Make sure Ollama is installed and the configured local model is available:
 ollama pull qwen3:4b-instruct-2507-q4_K_M
 ```
 
-Prepare the chunks if needed, then build the FAISS index on a CUDA-enabled GPU:
+Prepare the chunks if needed, then build the FAISS index on a CUDA-enabled GPU. The active index excludes FAQs so they remain available as evaluation questions; keep `--exclude-faq-from-index` when reproducing it:
 
 ```powershell
-python prepare_chunks.py myscheme_data/schemes.jsonl --out data
+python prepare_chunks.py myscheme_data/schemes.jsonl --out data --exclude-faq-from-index
 python index.py --chunks data/chunks.json --out data/index
+```
+
+Build and validate the optional lexical sidecar after indexing:
+
+```powershell
+python build_lexical_index.py --chunks data/index/chunks.json --out data/index/lexical.sqlite3
+python build_lexical_index.py --chunks data/index/chunks.json --out data/index/lexical.sqlite3 --check
 ```
 
 Start the app:
@@ -99,12 +114,46 @@ Local Ollama is the default. To enable Groq, set `GROQ_API_KEY` in `.env`, then 
 
 ## Configuration and data
 
-Model settings, retrieval threshold, context size, answer detail modes, and index paths are in `config.yaml`. Keep API keys in environment variables; do not commit `.env` or raw scheme data. The checked-in index is currently a small development sample; rebuild it from the intended scheme dataset for project evaluation.
+Model settings, retrieval mode, candidate limits, reranker, threshold, context size, answer detail modes, and index paths are in `config.yaml`. Keep API keys in environment variables; do not commit `.env` or raw scheme data. The active index has 30,928 chunks and a matching `build_info.json`; runtime loading validates row count, model name, and fingerprint.
 
-Run retrieval-only evaluation without calling an LLM:
+## Retrieval modes and rollback
+
+- `retrieval.mode: "dense"` is the default and rollback path.
+- `retrieval.mode: "hybrid"` enables scoped FTS5 lexical retrieval plus equal-weight RRF. It requires the lexical sidecar and its fingerprint check.
+- `retrieval.reranker.enabled: true` enables the selected `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1` reranker on CPU for **named-scheme questions only**. Broad-group, comparison, ambiguous, and unanswerable questions stay on the dense path. The first use downloads the model from Hugging Face; cache it before using `HF_HUB_OFFLINE=1`.
+- Dense cosine remains the evidence gate. BM25, RRF, and reranker scores are stored separately and are never compared directly with the 0.35 cosine threshold.
+
+To roll back, set `retrieval.reranker.enabled: false`; set `retrieval.mode: "dense"` as well if you also want to disable hybrid retrieval.
+
+## Broad scheme discovery
+
+- `retrieval.discovery.enabled: true` returns up to **10 distinct schemes** for broad-group questions.
+- Reviewed tags act as seeds, and global retrieval fills the remaining slots. This avoids limiting discovery to the small reviewed tag set while preserving known examples.
+- `answer.discovery.use_llm: false` uses a fast deterministic list with scheme name, state/level, section, and citations. Set it to `true` only if you want slower LLM-written summaries; the deterministic path is the default because it is faster and guarantees citation boundaries.
+- `retrieval.discovery.max_schemes`, `passages_per_scheme`, and `candidate_passages` control the discovery list. `answer.discovery.max_words` and `num_predict` apply only to the optional LLM path.
+
+To disable broad discovery and return to the previous broad retrieval path, set `retrieval.discovery.enabled: false`.
+
+## Evaluation
+
+Validate a versioned evaluation set without loading the embedding model or an LLM:
 
 ```powershell
-python evaluate.py --retrieval-only
+python evaluate.py --eval-set data/eval_accuracy_draft.jsonl --retrieval-only --dry-run
 ```
 
-Use `python evaluate.py --full` to evaluate all candidates. Full answer evaluation calls the configured default LLM.
+Run retrieval-only evaluation in one mode, saving raw results:
+
+```powershell
+python evaluate.py --eval-set data/eval_accuracy_draft.jsonl --retrieval-only --split development --mode dense --run-dir data/eval_results/my-dense-run
+python evaluate.py --eval-set data/eval_accuracy_draft.jsonl --retrieval-only --split development --mode lexical --run-dir data/eval_results/my-lexical-run
+python evaluate.py --eval-set data/eval_accuracy_draft.jsonl --retrieval-only --split development --mode hybrid --run-dir data/eval_results/my-hybrid-run
+```
+
+The files `data/eval_accuracy_draft.jsonl` and `data/scheme_tags_review_draft.json` are **draft, human-unreviewed** artifacts. Do not use them for final accuracy claims. After review, save approved records as `data/eval_accuracy.jsonl` and approved tags as `data/scheme_tags.json` with `reviewed: true` only for verified entries.
+
+Full answer evaluation calls the configured default LLM:
+
+```powershell
+python evaluate.py --eval-set data/eval_accuracy.jsonl --split development
+```
