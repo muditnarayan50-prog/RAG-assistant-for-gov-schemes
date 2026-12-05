@@ -30,6 +30,7 @@ class AnswerResult:
     resolved_question: Optional[ResolvedQuestion] = None
     answer_mode: str = "direct"
     discovered_schemes: Optional[List[DiscoveredScheme]] = None
+    discovery_metadata: Optional[Dict[str, Any]] = None
 
 
 def _not_found_text(language: str) -> str:
@@ -180,6 +181,8 @@ class AnswerGenerator:
         citations = [] if abstained else [
             {
                 "index": i + 1,
+                "chunk_id": chunk.get("id", f"{chunk.get('slug', 'unknown')}::{i}"),
+                "citation_key": chunk.get("id", f"{chunk.get('slug', 'unknown')}::{i}"),
                 "slug": chunk.get("slug"),
                 "scheme": chunk["scheme"],
                 "section": chunk["section"],
@@ -188,6 +191,7 @@ class AnswerGenerator:
                 "url": chunk["url"],
                 "retrieved": chunk["retrieved"],
                 "score": chunk["score"],
+                "text": chunk.get("text", ""),
             }
             for i, chunk in enumerate(context_chunks)
             if i + 1 in cited_numbers
@@ -305,6 +309,11 @@ class AnswerGenerator:
                 resolved_question=resolved,
                 answer_mode="list",
                 discovered_schemes=[],
+                discovery_metadata={
+                    "eligible_scheme_count": discovery.eligible_scheme_count,
+                    "scope_source": discovery.scope_source,
+                    "truncated": discovery.truncated,
+                },
             )
 
         if use_llm:
@@ -351,6 +360,11 @@ class AnswerGenerator:
             resolved_question=resolved,
             answer_mode="list",
             discovered_schemes=schemes,
+            discovery_metadata={
+                "eligible_scheme_count": discovery.eligible_scheme_count,
+                "scope_source": discovery.scope_source,
+                "truncated": discovery.truncated,
+            },
         )
 
     def _pack_discovery_context(
@@ -509,6 +523,8 @@ class AnswerGenerator:
         return [
             {
                 "index": i + 1,
+                "chunk_id": chunk.get("id", f"{chunk.get('slug', 'unknown')}::{i}"),
+                "citation_key": chunk.get("id", f"{chunk.get('slug', 'unknown')}::{i}"),
                 "slug": chunk.get("slug"),
                 "scheme": chunk["scheme"],
                 "section": chunk["section"],
@@ -517,6 +533,7 @@ class AnswerGenerator:
                 "url": chunk["url"],
                 "retrieved": chunk["retrieved"],
                 "score": chunk["score"],
+                "text": chunk.get("text", ""),
             }
             for i, chunk in enumerate(context_chunks)
             if i + 1 in cited_numbers

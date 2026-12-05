@@ -54,6 +54,40 @@ streamlit run app.py
 
 The first run also downloads the `BAAI/bge-m3` embedding model (about 2 GB). Rebuilding the index from scratch (see below) needs a CUDA GPU, and the raw myScheme data is not in this repo.
 
+## React app and local API
+
+With the Python requirements, search index, local Ollama model, and Node.js/npm available, build and serve the React app from the project root:
+
+```powershell
+python start_frontend.py
+```
+
+Open `http://127.0.0.1:8000`. FastAPI serves both the built SPA and `/api/*`. If `frontend/dist` is missing, the launcher builds it; after frontend changes, use `python start_frontend.py --build`. `npm ci` runs only when frontend dependencies are missing. Stop any existing process on port 8000 before launching another.
+
+For development with Vite hot reload, start the API separately:
+
+```powershell
+python -m uvicorn api:app --host 127.0.0.1 --port 8000
+```
+
+Then, in another terminal:
+
+```powershell
+cd frontend
+npm ci
+npm run dev
+```
+
+Open `http://127.0.0.1:5173`; Vite proxies `/api` to port 8000. Local Ollama remains the default. Groq is disabled unless `GROQ_API_KEY` is configured and must be explicitly selected; the UI warns that cloud mode sends the question and retrieved passages to Groq.
+
+If the React app or API is unavailable, the unchanged Streamlit fallback is:
+
+```powershell
+streamlit run app.py
+```
+
+See [frontend/README.md](frontend/README.md) for frontend development and browser-test details.
+
 ## Run locally
 
 Install dependencies in a Python environment:
@@ -153,6 +187,39 @@ python evaluate.py --eval-set data/eval_accuracy_draft.jsonl --retrieval-only --
 The files `data/eval_accuracy_draft.jsonl` and `data/scheme_tags_review_draft.json` are **draft, human-unreviewed** artifacts. Do not use them for final accuracy claims. After review, save approved records as `data/eval_accuracy.jsonl` and approved tags as `data/scheme_tags.json` with `reviewed: true` only for verified entries.
 
 Full answer evaluation calls the configured default LLM:
+
+```powershell
+python evaluate.py --eval-set data/eval_accuracy.jsonl --split development
+```
+
+## Tests
+
+Run the backend tests without the experimental scratch directory:
+
+```powershell
+python -m pytest -q --ignore=scratch
+```
+
+Run frontend lint, type checking, unit tests, and a production build:
+
+```powershell
+cd frontend
+npm run lint
+npm run typecheck
+npm test -- --run
+npm run build
+```
+
+For browser QA, install Chromium once and run the Playwright suite. It uses port 8001 by default; set `PYTHON` if your backend environment uses another Python executable.
+
+```powershell
+npx playwright install chromium
+npm run test:e2e
+```
+
+Browser checks include four real local answer flows, mocked request-lifecycle and long-content scenarios, four viewport sizes, and selected axe/keyboard checks. The accessibility checks are not a complete WCAG audit. No automated test submits a Groq request.
+
+## Evaluation
 
 ```powershell
 python evaluate.py --eval-set data/eval_accuracy.jsonl --split development
