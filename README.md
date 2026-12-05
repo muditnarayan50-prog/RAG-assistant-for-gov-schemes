@@ -86,8 +86,6 @@ If the React app or API is unavailable, the unchanged Streamlit fallback is:
 streamlit run app.py
 ```
 
-See [frontend/README.md](frontend/README.md) for frontend development and browser-test details.
-
 ## Run locally
 
 Install dependencies in a Python environment:
